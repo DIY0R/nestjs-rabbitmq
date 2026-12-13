@@ -182,6 +182,9 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
           message.properties.correlationId,
         );
       }
+      if (result.rejected && !this.options.queue.consumeOptions?.noAck) {
+        this.rmqNestjsConnectService.nack(message, false, false);
+      }
     } catch (error) {
       this.logger.error('Error processing message', { error, message });
       this.rmqNestjsConnectService.nack(message, false, false);
@@ -197,6 +200,7 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
     const errorMessages = await this.validate(messageParse, consumer.validate);
     if (errorMessages) return this.buildErrorResponse(errorMessages);
     const middlewareResult = await this.executeMiddlewares(consumer, message, messageParse);
+    if (middlewareResult.rejected) return middlewareResult;
     const interceptorsReversed = await this.interceptorsReverse(consumer, message, messageParse);
     if (middlewareResult.content != null) return middlewareResult;
     if (consumer.handler) {
@@ -220,14 +224,18 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
     messageParse: any,
   ): Promise<IResult> {
     const middlewares = this.getMiddlewares(consumer);
-    const result = { content: null, headers: {} };
+    const result: IResult = { content: null, headers: {} };
     try {
       for (const middleware of middlewares) {
         const middlewareResult = await middleware.use(message, messageParse);
         if (middlewareResult != undefined) result.content = middlewareResult;
       }
     } catch (error) {
-      result.headers = this.rmqErrorService.buildError(error);
+      return {
+        content: {},
+        headers: this.rmqErrorService.buildError(error),
+        rejected: true,
+      };
     }
     return result;
   }
