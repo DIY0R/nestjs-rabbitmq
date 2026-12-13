@@ -7,9 +7,11 @@ import {
   CONNECT_ERROR,
   CONNECT_FAILED_MESSAGE,
   INITIALIZATION_STEP_DELAY,
+  NOT_CONNECTED,
   RECONNECTION_INTERVAL,
   RMQ_OPTIONS,
   ROOT_MODULE_DECLARED,
+  STALE_MESSAGE,
   SUCCESSFUL_CONNECT,
 } from './constants';
 import {
@@ -17,6 +19,7 @@ import {
   ConfirmChannel,
   Connection,
   ConsumeMessage,
+  Message,
   Options,
   Replies,
   connect,
@@ -44,6 +47,11 @@ export class RmqNestjsConnectService implements OnModuleInit, OnModuleDestroy {
   public isConnected = false;
   private logger: LoggerService;
   private isInitialized = false;
+  private isClosing = false;
+  private reconnectTimer: NodeJS.Timeout = null;
+  private recovery: Promise<void> = null;
+  private readonly setups: (() => Promise<void>)[] = [];
+  private readonly deliveredOn = new WeakMap<Message, Channel>();
   constructor(
     @Inject(RMQ_OPTIONS)
     private readonly RMQOptions: IRMQOptions,
@@ -56,8 +64,22 @@ export class RmqNestjsConnectService implements OnModuleInit, OnModuleDestroy {
   async onModuleInit(): Promise<void> {
     if (this.isInitialized) throw Error(ROOT_MODULE_DECLARED);
     await this.setUpConnect(this.RMQOptions.connectOptions);
-    await this.setUpChannels();
     this.isInitialized = true;
+  }
+
+  /**
+   * Runs the setup now and again after every reconnect. Everything that lives on a channel
+   * (exchanges, queues, bindings, consumers) has to be declared through it.
+   */
+  async addSetup(setup: () => Promise<void>): Promise<void> {
+    await this.initializationCheck();
+    await setup();
+    this.setups.push(setup);
+  }
+
+  /** Resolves once a running recovery is over, whether it succeeded or not. */
+  async waitForRecovery(): Promise<void> {
+    await this.recovery?.catch(() => {});
   }
 
   async assertExchange(options: IExchange): Promise<Replies.AssertExchange> {
@@ -75,11 +97,19 @@ export class RmqNestjsConnectService implements OnModuleInit, OnModuleDestroy {
   }
 
   ack(...params: Parameters<Channel['ack']>): ReturnType<Channel['ack']> {
-    return this.baseChannel.ack(...params);
+    if (this.canSettle(params[0])) this.baseChannel.ack(...params);
   }
 
   nack(...params: Parameters<Channel['nack']>): ReturnType<Channel['nack']> {
-    return this.baseChannel.nack(...params);
+    if (this.canSettle(params[0])) this.baseChannel.nack(...params);
+  }
+
+  /** Delivery tags are only valid on the channel that delivered the message. */
+  private canSettle(message: Message): boolean {
+    const channel = this.deliveredOn.get(message) ?? this.baseChannel;
+    if (channel && channel === this.baseChannel) return true;
+    this.logger.warn(STALE_MESSAGE);
+    return false;
   }
 
   async assertQueue(typeQueue: TypeQueue, options?: IQueue): Promise<Replies.AssertQueue> {
@@ -96,6 +126,8 @@ export class RmqNestjsConnectService implements OnModuleInit, OnModuleDestroy {
 
   async getBaseChannel() {
     await this.initializationCheck();
+    await this.waitForRecovery();
+    this.assertConnected();
     return this.baseChannel;
   }
 
@@ -133,7 +165,7 @@ export class RmqNestjsConnectService implements OnModuleInit, OnModuleDestroy {
     try {
       await this.replyToChannel.consume(
         queue,
-        listenQueue,
+        this.onDelivery(this.replyToChannel, queue, listenQueue),
         consumeOptions || {
           noAck: true,
         },
@@ -151,7 +183,7 @@ export class RmqNestjsConnectService implements OnModuleInit, OnModuleDestroy {
     try {
       await this.baseChannel.consume(
         queue,
-        listenQueue,
+        this.onDelivery(this.baseChannel, queue, listenQueue),
         consumeOptions || {
           noAck: false,
         },
@@ -167,6 +199,8 @@ export class RmqNestjsConnectService implements OnModuleInit, OnModuleDestroy {
   ): Promise<void> {
     try {
       await this.initializationCheck();
+      await this.waitForRecovery();
+      this.assertConnected();
       this.baseChannel.publish(
         sendMessage.exchange,
         sendMessage.routingKey,
@@ -182,34 +216,88 @@ export class RmqNestjsConnectService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private onDelivery(
+    channel: Channel,
+    queue: string,
+    listenQueue: (msg: ConsumeMessage | null) => void,
+  ) {
+    return (message: ConsumeMessage | null) => {
+      if (!message) {
+        this.logger.error(`Consumer of queue '${queue}' was cancelled by RabbitMQ`);
+        this.closeConnection(this.connection);
+        return;
+      }
+      this.deliveredOn.set(message, channel);
+      listenQueue(message);
+    };
+  }
+
+  private assertConnected() {
+    if (!this.isConnected) throw new Error(NOT_CONNECTED);
+  }
+
   private async setUpConnect(connectOptions: IRMQConnectConfig): Promise<void> {
+    const connection = await connect(
+      connectOptions,
+      this.RMQOptions.extendedOptions?.socketOptions,
+    );
+    let isLost = false;
+    connection.on(CLOSE_EVENT, err => {
+      isLost = true;
+      // While connecting, the failed setup below reports the loss.
+      if (!this.isConnected || this.connection !== connection) return;
+      this.resetConnection();
+      if (this.isClosing) return;
+      this.logger.error(`${CLOSE_MESSAGE}: ${err?.message}`);
+      this.reconnect(connectOptions);
+    });
+    connection.on(CONNECT_ERROR, err => {
+      this.logger.error(`${CONNECT_FAILED_MESSAGE}: ${err.message}`);
+    });
+    connection.on(CONNECT_BLOCKED, reason => {
+      this.logger.error(`${CONNECT_BLOCKED_MESSAGE}: ${reason}`);
+    });
+
+    this.connection = connection;
+    this.recovery = this.recover();
     try {
-      this.connection = await connect(
-        connectOptions,
-        this.RMQOptions.extendedOptions?.socketOptions,
-      );
+      await this.recovery;
+      if (isLost || this.isClosing) throw new Error(NOT_CONNECTED);
       this.isConnected = true;
       this.logger.log(SUCCESSFUL_CONNECT);
-      this.connection.on(CLOSE_EVENT, err => {
-        this.isConnected = false;
-        this.logger.error(`${CLOSE_MESSAGE}: ${err.message}`);
-        this.reconnect(connectOptions);
-      });
-
-      this.connection.on(CONNECT_ERROR, err => {
-        this.logger.error(`${CONNECT_FAILED_MESSAGE}: ${err.message}`);
-      });
-      this.connection.on(CONNECT_BLOCKED, err => {
-        this.logger.error(`${CONNECT_BLOCKED_MESSAGE}: ${err.message}`);
-      });
-    } catch (err) {
-      this.logger.error(`Failed to connect: ${err.message}`);
+    } catch (error) {
+      this.resetConnection();
+      await this.closeConnection(connection);
+      throw error;
+    } finally {
+      this.recovery = null;
     }
   }
 
-  private async reconnect(options: IRMQConnectConfig): Promise<void> {
+  private async recover(): Promise<void> {
+    await this.setUpChannels();
+    for (const setup of this.setups) await setup();
+  }
+
+  private resetConnection() {
+    this.isConnected = false;
+    this.connection = null;
+    this.baseChannel = null;
+    this.replyToChannel = null;
+  }
+
+  private async closeConnection(connection: Connection): Promise<void> {
+    try {
+      await connection?.close();
+    } catch {
+      // already closed
+    }
+  }
+
+  private reconnect(options: IRMQConnectConfig): void {
+    if (this.isClosing) return;
     this.logger.log('Attempting to reconnect...');
-    setTimeout(async () => {
+    this.reconnectTimer = setTimeout(async () => {
       try {
         await this.setUpConnect(options);
       } catch (err) {
@@ -241,6 +329,8 @@ export class RmqNestjsConnectService implements OnModuleInit, OnModuleDestroy {
   async sendToQueue(queue: string, content: Buffer, options?: Options.Publish): Promise<boolean> {
     try {
       await this.initializationCheck();
+      await this.waitForRecovery();
+      this.assertConnected();
       return this.baseChannel.sendToQueue(queue, content, options);
     } catch (error) {
       throw new Error(`Failed to send message ${error}`);
@@ -254,16 +344,35 @@ export class RmqNestjsConnectService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async createChannel() {
-    return await this.connection.createChannel();
+    return this.watchChannel(await this.connection.createChannel());
   }
 
   private async createConfirmChannel() {
-    return await this.connection.createConfirmChannel();
+    return this.watchChannel(await this.connection.createConfirmChannel());
+  }
+
+  /** A closed channel takes its consumers with it, so the whole connection is set up again. */
+  private watchChannel<T extends Channel>(channel: T): T {
+    const { connection } = this;
+    channel.on(CONNECT_ERROR, err => this.logger.error(`Channel error: ${err.message}`));
+    channel.on(CLOSE_EVENT, () => {
+      if (!this.isClosing) this.closeConnection(connection);
+    });
+    return channel;
   }
 
   async onModuleDestroy(): Promise<void> {
-    await this.baseChannel.close();
-    await this.replyToChannel.close();
-    await this.connection.close();
+    this.isClosing = true;
+    clearTimeout(this.reconnectTimer);
+    await this.waitForRecovery();
+    if (!this.isConnected) return;
+    const { connection } = this;
+    try {
+      await this.baseChannel.close();
+      await this.replyToChannel.close();
+    } catch (error) {
+      this.logger.warn(`Failed to close channels: ${error.message}`);
+    }
+    await this.closeConnection(connection);
   }
 }

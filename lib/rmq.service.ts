@@ -82,12 +82,14 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async init() {
+    if (this.options?.queue) this.scanMetaTags();
+    await this.rmqNestjsConnectService.addSetup(() => this.setUpTopology());
+  }
+
+  private async setUpTopology() {
     this.exchange = await this.rmqNestjsConnectService.assertExchange(this.options.exchange);
     if (this.options?.replyTo) await this.assertReplyQueue();
-    if (this.options?.queue) {
-      this.scanMetaTags();
-      await this.bindQueueExchange();
-    }
+    if (this.options?.queue) await this.bindQueueExchange();
   }
 
   public async send<IMessage, IReply>(
@@ -97,6 +99,7 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
   ): Promise<IReply> {
     if (!this.replyToQueue) throw Error(INDICATE_REPLY_QUEUE);
     await this.initializationCheck();
+    await this.rmqNestjsConnectService.waitForRecovery();
     const correlationId = getUniqId();
     const timeout = options?.timeout ?? this.options.messageTimeout ?? DEFAULT_TIMEOUT;
     return new Promise<IReply>(async (resolve, reject) => {
@@ -117,21 +120,27 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
           reject(new RMQError(NACKED));
         }
       };
-      await this.rmqNestjsConnectService.publish(
-        {
-          exchange: this.options.exchange.exchange,
-          routingKey: topic,
-          content: this.serDes.serialize(message),
-          options: {
-            replyTo: this.replyToQueue.queue,
-            appId: this.options.serviceName,
-            correlationId,
-            timestamp: new Date().getTime(),
-            ...options,
+      try {
+        await this.rmqNestjsConnectService.publish(
+          {
+            exchange: this.options.exchange.exchange,
+            routingKey: topic,
+            content: this.serDes.serialize(message),
+            options: {
+              replyTo: this.replyToQueue.queue,
+              appId: this.options.serviceName,
+              correlationId,
+              timestamp: new Date().getTime(),
+              ...options,
+            },
           },
-        },
-        confirmationFunction,
-      );
+          confirmationFunction,
+        );
+      } catch (error) {
+        clearTimeout(timerId);
+        this.sendResponseEmitter.removeAllListeners(correlationId);
+        reject(error);
+      }
     });
   }
 
@@ -149,19 +158,23 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
         }
         resolve({ status: 'ok' });
       };
-      await this.rmqNestjsConnectService.publish(
-        {
-          exchange: this.options.exchange.exchange,
-          routingKey: topic,
-          content: this.serDes.serialize(message),
-          options: {
-            appId: this.options.serviceName,
-            timestamp: new Date().getTime(),
-            ...options,
+      try {
+        await this.rmqNestjsConnectService.publish(
+          {
+            exchange: this.options.exchange.exchange,
+            routingKey: topic,
+            content: this.serDes.serialize(message),
+            options: {
+              appId: this.options.serviceName,
+              timestamp: new Date().getTime(),
+              ...options,
+            },
           },
-        },
-        confirmationFunction,
-      );
+          confirmationFunction,
+        );
+      } catch (error) {
+        return reject(error);
+      }
       if (this.extendedOptions?.typeChannel !== TypeChannel.CONFIRM_CHANNEL) {
         resolve({ status: 'ok' });
       }
@@ -324,13 +337,13 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
       TypeQueue.QUEUE,
       this.options.queue,
     );
-    this.rmqMessageTags.forEach(async (_, key) => {
+    for (const key of this.rmqMessageTags.keys()) {
       await this.rmqNestjsConnectService.bindQueue({
         queue: queue.queue,
         source: this.exchange.exchange,
         pattern: key.toString(),
       });
-    });
+    }
     await this.rmqNestjsConnectService.listenQueue(
       queueName,
       this.listenQueue.bind(this),
