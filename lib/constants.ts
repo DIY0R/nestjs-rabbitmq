@@ -36,10 +36,15 @@ export const NON_DECLARED_ROUTE = 'No Message Route has been declared in the Mod
 
 export const ERROR_NO_ROUTE = "Requested service doesn't have a MessageRoute with this path";
 export const EMPTY_OBJECT_MESSAGE = 'Received empty object message content';
+export const NOT_OBJECT_MESSAGE = 'Message content must be an object';
 export const MESSAGE_NON = 'Send an existing message';
 export const CLOSE_MESSAGE = 'Disconnected from RMQ. Trying to reconnect';
 export const CONNECT_FAILED_MESSAGE = 'Failed to connect to RMQ';
 export const WRONG_CREDENTIALS_MESSAGE = 'Wrong credentials for RMQ';
 export const CONNECT_BLOCKED_MESSAGE = 'Connection blocked';
 export const SUCCESSFUL_CONNECT = 'Successfully connected to RabbitMQ';
+export const NOT_CONNECTED = 'No connection to RabbitMQ';
+export const STALE_MESSAGE =
+  'Message was delivered on a lost connection and cannot be settled, RabbitMQ will redeliver it';
+export const ALREADY_SETTLED = 'Message is already acknowledged or rejected, ignoring';
 export const ROOT_MODULE_DECLARED = 'Root RmqNestjsModule already declared!';

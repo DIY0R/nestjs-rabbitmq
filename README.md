@@ -405,6 +405,15 @@ In some cases, when a non-processable message arrives in the queue, it will stay
 
 If you want to manually acknowledge messages, set `consumeOptions: { noAck: false }` in the queue. If you want the library to automatically acknowledge messages, set `noAck: true`, so you don't have to explicitly call `ack`.
 
+With `noAck: false` the library settles the messages that never reach your method:
+
+| Case | Result |
+| --- | --- |
+| Invalid content, failed validation, no matching route, a middleware throws | `nack` without requeue, so the message is dropped or goes to the dead-letter exchange of the queue |
+| A middleware returns a value | `ack` |
+
+Once your method is called, settling the message is up to you, also when the method throws. A second `ack` or `nack` for the same message is ignored with a warning.
+
 Here’s a more polished version of your text:
 
 ---
@@ -439,6 +448,19 @@ export class MyClass {
 
 If the input message fails validation, the library will immediately send back an error without invoking your method, middlewares and interceptors.
 
+The message is converted to the DTO class with `class-transformer` before validation, and your method receives that instance. Messages that are not objects are rejected. Nested objects need both `@ValidateNested()` and `@Type()`, otherwise they are rejected:
+
+```typescript
+import { Type } from 'class-transformer';
+import { ValidateNested } from 'class-validator';
+
+export class MyNestedClass {
+  @ValidateNested()
+  @Type(() => MyClass)
+  inner: MyClass;
+}
+```
+
 ### Middleware
 
 Middleware allows you to execute additional logic before message processing.You can declare middleware at various levels, including the module level, provider level, and specific endpoint level.
@@ -465,6 +487,8 @@ export class EventMiddleware implements IRmqMiddleware {
 ```
 
 If nothing is returned, the execution of the middleware chain will continue.
+
+If a middleware throws, the remaining middlewares, the interceptors and the handler are not executed. The error is sent back to the caller, and the message is rejected without requeue (it goes to the dead-letter exchange if one is configured), unless the queue is consumed with `noAck: true`.
 
 EventMiddleware implements the `use` method, which takes two parameters: `message`, which is the standard `ConsumeMessage` from amqplib, and `content`, which is your message that has passed through [deserialization](#serializationdeserialization-in-specific-module).
 
@@ -652,6 +676,8 @@ const isConnected = this.rmqService.healthCheck();
 ```
 
 **'this.rmqService.healthCheck()'** - Check if you are still connected to RMQ.
+
+If the connection is lost, the library keeps trying to reconnect every 5 seconds and then declares exchanges, queues, bindings and consumers again. Until that is finished `healthCheck()` returns `false`, and `send` and `notify` reject. Messages that were being processed when the connection was lost are redelivered by RabbitMQ, so handlers should be idempotent.
 
 ```ts
 this.rmqService.ack(message);

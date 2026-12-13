@@ -32,6 +32,7 @@ import {
   SERDES,
   TIMEOUT_ERROR,
   NON_DECLARED_ROUTE,
+  NOT_OBJECT_MESSAGE,
   RMQ_OPTIONS,
 } from './constants';
 import { ConsumeMessage, Message, Replies, Channel, Options } from 'amqplib';
@@ -41,7 +42,8 @@ import { getUniqId } from './common/get-uniqId';
 import { EventEmitter } from 'stream';
 import { RQMColorLogger } from './common/logger';
 import { ModuleRef } from '@nestjs/core';
-import { validate } from 'class-validator';
+import { plainToInstance } from 'class-transformer';
+import { validate, ValidationError } from 'class-validator';
 
 @Injectable()
 export class RmqService implements OnModuleInit, OnModuleDestroy {
@@ -82,12 +84,14 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async init() {
+    if (this.options?.queue) this.scanMetaTags();
+    await this.rmqNestjsConnectService.addSetup(() => this.setUpTopology());
+  }
+
+  private async setUpTopology() {
     this.exchange = await this.rmqNestjsConnectService.assertExchange(this.options.exchange);
     if (this.options?.replyTo) await this.assertReplyQueue();
-    if (this.options?.queue) {
-      this.scanMetaTags();
-      await this.bindQueueExchange();
-    }
+    if (this.options?.queue) await this.bindQueueExchange();
   }
 
   public async send<IMessage, IReply>(
@@ -97,6 +101,7 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
   ): Promise<IReply> {
     if (!this.replyToQueue) throw Error(INDICATE_REPLY_QUEUE);
     await this.initializationCheck();
+    await this.rmqNestjsConnectService.waitForRecovery();
     const correlationId = getUniqId();
     const timeout = options?.timeout ?? this.options.messageTimeout ?? DEFAULT_TIMEOUT;
     return new Promise<IReply>(async (resolve, reject) => {
@@ -117,21 +122,27 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
           reject(new RMQError(NACKED));
         }
       };
-      await this.rmqNestjsConnectService.publish(
-        {
-          exchange: this.options.exchange.exchange,
-          routingKey: topic,
-          content: this.serDes.serialize(message),
-          options: {
-            replyTo: this.replyToQueue.queue,
-            appId: this.options.serviceName,
-            correlationId,
-            timestamp: new Date().getTime(),
-            ...options,
+      try {
+        await this.rmqNestjsConnectService.publish(
+          {
+            exchange: this.options.exchange.exchange,
+            routingKey: topic,
+            content: this.serDes.serialize(message),
+            options: {
+              replyTo: this.replyToQueue.queue,
+              appId: this.options.serviceName,
+              correlationId,
+              timestamp: new Date().getTime(),
+              ...options,
+            },
           },
-        },
-        confirmationFunction,
-      );
+          confirmationFunction,
+        );
+      } catch (error) {
+        clearTimeout(timerId);
+        this.sendResponseEmitter.removeAllListeners(correlationId);
+        reject(error);
+      }
     });
   }
 
@@ -149,19 +160,23 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
         }
         resolve({ status: 'ok' });
       };
-      await this.rmqNestjsConnectService.publish(
-        {
-          exchange: this.options.exchange.exchange,
-          routingKey: topic,
-          content: this.serDes.serialize(message),
-          options: {
-            appId: this.options.serviceName,
-            timestamp: new Date().getTime(),
-            ...options,
+      try {
+        await this.rmqNestjsConnectService.publish(
+          {
+            exchange: this.options.exchange.exchange,
+            routingKey: topic,
+            content: this.serDes.serialize(message),
+            options: {
+              appId: this.options.serviceName,
+              timestamp: new Date().getTime(),
+              ...options,
+            },
           },
-        },
-        confirmationFunction,
-      );
+          confirmationFunction,
+        );
+      } catch (error) {
+        return reject(error);
+      }
       if (this.extendedOptions?.typeChannel !== TypeChannel.CONFIRM_CHANNEL) {
         resolve({ status: 'ok' });
       }
@@ -182,10 +197,17 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
           message.properties.correlationId,
         );
       }
+      if (result.settle) this.settle(message, result.settle);
     } catch (error) {
       this.logger.error('Error processing message', { error, message });
-      this.rmqNestjsConnectService.nack(message, false, false);
+      this.settle(message, 'nack');
     }
+  }
+
+  private settle(message: ConsumeMessage, how: 'ack' | 'nack') {
+    if (this.rmqNestjsConnectService.isSettled(message)) return;
+    if (how === 'ack') this.rmqNestjsConnectService.ack(message);
+    else this.rmqNestjsConnectService.nack(message, false, false);
   }
 
   private async handle(
@@ -194,11 +216,15 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
     consumer?: MetaTagEndpoint,
   ): Promise<IResult> {
     if (!consumer) return this.buildErrorResponse(NON_ROUTE);
-    const errorMessages = await this.validate(messageParse, consumer.validate);
-    if (errorMessages) return this.buildErrorResponse(errorMessages);
+    if (consumer.validate) {
+      const { value, errorMessages } = await this.validate(messageParse, consumer.validate);
+      if (errorMessages) return this.buildErrorResponse(errorMessages);
+      messageParse = value;
+    }
     const middlewareResult = await this.executeMiddlewares(consumer, message, messageParse);
+    if (middlewareResult.settle) return middlewareResult;
     const interceptorsReversed = await this.interceptorsReverse(consumer, message, messageParse);
-    if (middlewareResult.content != null) return middlewareResult;
+    if (middlewareResult.content != null) return { ...middlewareResult, settle: 'ack' };
     if (consumer.handler) {
       const result = await this.handleMessage(consumer.handler, messageParse, message);
       await this.reverseInterceptors(interceptorsReversed, result.content, message);
@@ -220,14 +246,18 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
     messageParse: any,
   ): Promise<IResult> {
     const middlewares = this.getMiddlewares(consumer);
-    const result = { content: null, headers: {} };
+    const result: IResult = { content: null, headers: {} };
     try {
       for (const middleware of middlewares) {
         const middlewareResult = await middleware.use(message, messageParse);
         if (middlewareResult != undefined) result.content = middlewareResult;
       }
     } catch (error) {
-      result.headers = this.rmqErrorService.buildError(error);
+      return {
+        content: {},
+        headers: this.rmqErrorService.buildError(error),
+        settle: 'nack',
+      };
     }
     return result;
   }
@@ -269,16 +299,24 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async validate(
-    messageParse: object,
+    messageParse: unknown,
     paramType: new () => object,
-  ): Promise<string | undefined> {
-    if (!paramType) return;
-    const object = Object.assign(new paramType(), messageParse);
-    const errors = await validate(object);
-    if (errors.length) {
-      const errorMessages = errors.flatMap(error => Object.values(error.constraints)).join('; ');
-      return errorMessages;
+  ): Promise<{ value?: object; errorMessages?: string }> {
+    if (messageParse === null || typeof messageParse !== 'object' || Array.isArray(messageParse)) {
+      return { errorMessages: NOT_OBJECT_MESSAGE };
     }
+    const value = plainToInstance(paramType, messageParse);
+    // Must be set explicitly: class-validator skips this check when no options are passed.
+    const errors = await validate(value, { forbidUnknownValues: true });
+    if (errors.length) return { errorMessages: this.collectErrorMessages(errors).join('; ') };
+    return { value };
+  }
+
+  private collectErrorMessages(errors: ValidationError[], parentPath = ''): string[] {
+    return errors.flatMap(({ property, constraints, children }) => [
+      ...Object.values(constraints ?? {}).map(message => parentPath + message),
+      ...this.collectErrorMessages(children ?? [], `${parentPath}${property}.`),
+    ]);
   }
 
   private async handleMessage(
@@ -297,12 +335,12 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
 
   private async sendReply(
     replyTo: string,
-    consumer: MetaTagEndpoint,
+    consumer: MetaTagEndpoint | undefined,
     result: IResult,
     correlationId: string,
   ) {
     const serializedResult =
-      consumer.serdes?.serialize(result.content) || this.serDes.serialize(result.content);
+      consumer?.serdes?.serialize(result.content) || this.serDes.serialize(result.content);
     await this.rmqNestjsConnectService.sendToReplyQueue({
       replyTo,
       content: serializedResult,
@@ -324,13 +362,13 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
       TypeQueue.QUEUE,
       this.options.queue,
     );
-    this.rmqMessageTags.forEach(async (_, key) => {
+    for (const key of this.rmqMessageTags.keys()) {
       await this.rmqNestjsConnectService.bindQueue({
         queue: queue.queue,
         source: this.exchange.exchange,
         pattern: key.toString(),
       });
-    });
+    }
     await this.rmqNestjsConnectService.listenQueue(
       queueName,
       this.listenQueue.bind(this),
@@ -357,6 +395,7 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
       headers: this.rmqErrorService.buildError(
         new RMQError(errorMessage, this.options.serviceName),
       ),
+      settle: 'nack',
     };
   }
 

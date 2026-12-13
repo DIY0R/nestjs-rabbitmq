@@ -3,6 +3,7 @@ import { Test } from '@nestjs/testing';
 import { RmqServiceController } from './mocks/rmq.controller';
 import { RmqModule, RmqService, TypeChannel, RMQError } from '../lib';
 import { ConnectionMockModule } from './mocks/rmq-nestjs.module';
+import { RmqNestjsConnectService } from '../lib/rmq-connect.service';
 import { hostname } from 'node:os';
 import { MyGlobalRMQErrorHandler } from './mocks/error.handlers';
 import { MyClass } from './mocks/dto/myClass.dto';
@@ -11,6 +12,7 @@ describe('RMQe2e', () => {
   let api: INestApplication;
   let rmqServiceController: RmqServiceController;
   let rmqService: RmqService;
+  let rmqConnectService: RmqNestjsConnectService;
 
   beforeAll(async () => {
     const apiModule = await Test.createTestingModule({
@@ -57,6 +59,7 @@ describe('RMQe2e', () => {
 
     rmqServiceController = apiModule.get<RmqServiceController>(RmqServiceController);
     rmqService = apiModule.get<RmqService>(RmqService);
+    rmqConnectService = apiModule.get(RmqNestjsConnectService);
   });
 
   test('check connection', async () => {
@@ -188,6 +191,21 @@ describe('RMQe2e', () => {
       }>(obj, topic);
       expect(message).toEqual({ return: true });
     });
+
+    it('does not call the handler when middleware throws', async () => {
+      const ack = jest.spyOn(rmqService, 'ack');
+      const nack = jest.spyOn(rmqConnectService, 'nack');
+      const topic = 'text.middleware.error';
+      await expect(rmqServiceController.sendMessage({}, topic)).rejects.toMatchObject({
+        message: 'Forbidden',
+        status: 403,
+      });
+      await delay(100);
+      expect(ack).not.toHaveBeenCalled();
+      expect(nack).toHaveBeenCalledTimes(1);
+      ack.mockRestore();
+      nack.mockRestore();
+    });
   });
 
   describe('validation messages', () => {
@@ -214,6 +232,42 @@ describe('RMQe2e', () => {
           'The name must be less than 5; age must be an integer number',
         );
       }
+    });
+
+    it('passes the validated instance to the handler', async () => {
+      const topic = 'message.valid.instance';
+      const reply = await rmqServiceController.sendMessage({ age: 20, name: 'Diy0r' }, topic);
+      expect(reply).toEqual({ isInstance: true });
+    });
+
+    it.each([
+      ['own "constructor" key', '{"constructor":"x","name":5,"age":1}'],
+      ['own "__proto__" key', '{"__proto__":{},"name":5,"age":1}'],
+    ])('rejects an invalid message with %s', async (_, json) => {
+      await expect(
+        rmqServiceController.sendMessage(JSON.parse(json), 'message.valid'),
+      ).rejects.toThrow('name must be a string');
+    });
+
+    it.each(['null', '[]', '"text"', '1'])('rejects the non-object message %s', async json => {
+      await expect(
+        rmqServiceController.sendMessage(JSON.parse(json), 'message.valid'),
+      ).rejects.toThrow('Message content must be an object');
+    });
+
+    it('validates nested objects', async () => {
+      const topic = 'message.valid.nested';
+      const valid = { inner: { age: 20, name: 'Diy0r' } };
+      expect(await rmqServiceController.sendMessage(valid, topic)).toEqual({ message: valid });
+      await expect(
+        rmqServiceController.sendMessage({ inner: { age: '20', name: 'Diy0r' } }, topic),
+      ).rejects.toThrow('inner.age must be an integer number');
+    });
+
+    it('rejects nested objects that have no @Type', async () => {
+      await expect(
+        rmqServiceController.sendMessage({ inner: { age: '20' } }, 'message.valid.untyped'),
+      ).rejects.toThrow('inner.an unknown value was passed to the validate function');
     });
   });
 

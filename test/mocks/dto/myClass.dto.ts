@@ -1,4 +1,5 @@
-import { IsInt, IsString, MaxLength } from 'class-validator';
+import { Type } from 'class-transformer';
+import { IsInt, IsString, MaxLength, ValidateNested } from 'class-validator';
 
 export class MyClass {
   @IsString()
@@ -7,4 +8,15 @@ export class MyClass {
 
   @IsInt()
   age: number;
+}
+
+export class MyNestedClass {
+  @ValidateNested()
+  @Type(() => MyClass)
+  inner: MyClass;
+}
+
+export class MyUntypedNestedClass {
+  @ValidateNested()
+  inner: MyClass;
 }
