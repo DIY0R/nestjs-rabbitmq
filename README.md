@@ -439,6 +439,19 @@ export class MyClass {
 
 If the input message fails validation, the library will immediately send back an error without invoking your method, middlewares and interceptors.
 
+The message is converted to the DTO class with `class-transformer` before validation, and your method receives that instance. Messages that are not objects are rejected. Nested objects need both `@ValidateNested()` and `@Type()`, otherwise they are rejected:
+
+```typescript
+import { Type } from 'class-transformer';
+import { ValidateNested } from 'class-validator';
+
+export class MyNestedClass {
+  @ValidateNested()
+  @Type(() => MyClass)
+  inner: MyClass;
+}
+```
+
 ### Middleware
 
 Middleware allows you to execute additional logic before message processing.You can declare middleware at various levels, including the module level, provider level, and specific endpoint level.

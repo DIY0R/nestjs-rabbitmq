@@ -32,6 +32,7 @@ import {
   SERDES,
   TIMEOUT_ERROR,
   NON_DECLARED_ROUTE,
+  NOT_OBJECT_MESSAGE,
   RMQ_OPTIONS,
 } from './constants';
 import { ConsumeMessage, Message, Replies, Channel, Options } from 'amqplib';
@@ -41,7 +42,8 @@ import { getUniqId } from './common/get-uniqId';
 import { EventEmitter } from 'stream';
 import { RQMColorLogger } from './common/logger';
 import { ModuleRef } from '@nestjs/core';
-import { validate } from 'class-validator';
+import { plainToInstance } from 'class-transformer';
+import { validate, ValidationError } from 'class-validator';
 
 @Injectable()
 export class RmqService implements OnModuleInit, OnModuleDestroy {
@@ -194,8 +196,11 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
     consumer?: MetaTagEndpoint,
   ): Promise<IResult> {
     if (!consumer) return this.buildErrorResponse(NON_ROUTE);
-    const errorMessages = await this.validate(messageParse, consumer.validate);
-    if (errorMessages) return this.buildErrorResponse(errorMessages);
+    if (consumer.validate) {
+      const { value, errorMessages } = await this.validate(messageParse, consumer.validate);
+      if (errorMessages) return this.buildErrorResponse(errorMessages);
+      messageParse = value;
+    }
     const middlewareResult = await this.executeMiddlewares(consumer, message, messageParse);
     const interceptorsReversed = await this.interceptorsReverse(consumer, message, messageParse);
     if (middlewareResult.content != null) return middlewareResult;
@@ -269,16 +274,24 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async validate(
-    messageParse: object,
+    messageParse: unknown,
     paramType: new () => object,
-  ): Promise<string | undefined> {
-    if (!paramType) return;
-    const object = Object.assign(new paramType(), messageParse);
-    const errors = await validate(object);
-    if (errors.length) {
-      const errorMessages = errors.flatMap(error => Object.values(error.constraints)).join('; ');
-      return errorMessages;
+  ): Promise<{ value?: object; errorMessages?: string }> {
+    if (messageParse === null || typeof messageParse !== 'object' || Array.isArray(messageParse)) {
+      return { errorMessages: NOT_OBJECT_MESSAGE };
     }
+    const value = plainToInstance(paramType, messageParse);
+    // Must be set explicitly: class-validator skips this check when no options are passed.
+    const errors = await validate(value, { forbidUnknownValues: true });
+    if (errors.length) return { errorMessages: this.collectErrorMessages(errors).join('; ') };
+    return { value };
+  }
+
+  private collectErrorMessages(errors: ValidationError[], parentPath = ''): string[] {
+    return errors.flatMap(({ property, constraints, children }) => [
+      ...Object.values(constraints ?? {}).map(message => parentPath + message),
+      ...this.collectErrorMessages(children ?? [], `${parentPath}${property}.`),
+    ]);
   }
 
   private async handleMessage(

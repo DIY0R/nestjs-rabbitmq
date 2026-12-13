@@ -36,6 +36,7 @@ export const NON_DECLARED_ROUTE = 'No Message Route has been declared in the Mod
 
 export const ERROR_NO_ROUTE = "Requested service doesn't have a MessageRoute with this path";
 export const EMPTY_OBJECT_MESSAGE = 'Received empty object message content';
+export const NOT_OBJECT_MESSAGE = 'Message content must be an object';
 export const MESSAGE_NON = 'Send an existing message';
 export const CLOSE_MESSAGE = 'Disconnected from RMQ. Trying to reconnect';
 export const CONNECT_FAILED_MESSAGE = 'Failed to connect to RMQ';
