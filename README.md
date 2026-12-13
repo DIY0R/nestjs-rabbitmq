@@ -466,6 +466,8 @@ export class EventMiddleware implements IRmqMiddleware {
 
 If nothing is returned, the execution of the middleware chain will continue.
 
+If a middleware throws, the remaining middlewares, the interceptors and the handler are not executed. The error is sent back to the caller, and the message is rejected without requeue (it goes to the dead-letter exchange if one is configured), unless the queue is consumed with `noAck: true`.
+
 EventMiddleware implements the `use` method, which takes two parameters: `message`, which is the standard `ConsumeMessage` from amqplib, and `content`, which is your message that has passed through [deserialization](#serializationdeserialization-in-specific-module).
 
 #### Module Level

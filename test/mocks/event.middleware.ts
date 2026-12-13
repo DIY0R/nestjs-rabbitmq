@@ -1,5 +1,5 @@
 import { ConsumeMessage } from 'amqplib';
-import { IRmqMiddleware } from '../../lib';
+import { IRmqMiddleware, RMQError } from '../../lib';
 
 export class EventMiddlewareModule implements IRmqMiddleware {
   async use(message: ConsumeMessage, content: any): Promise<void> {
@@ -21,5 +21,10 @@ export class EventMiddlewareEndpoint implements IRmqMiddleware {
 export class EventMiddlewareEndpointReturn implements IRmqMiddleware {
   async use(message: ConsumeMessage, content: any): Promise<any> {
     return { return: true };
+  }
+}
+export class EventMiddlewareEndpointError implements IRmqMiddleware {
+  async use(message: ConsumeMessage, content: any): Promise<void> {
+    throw new RMQError('Forbidden', 'myService', 403);
   }
 }
