@@ -46,4 +46,5 @@ export const SUCCESSFUL_CONNECT = 'Successfully connected to RabbitMQ';
 export const NOT_CONNECTED = 'No connection to RabbitMQ';
 export const STALE_MESSAGE =
   'Message was delivered on a lost connection and cannot be settled, RabbitMQ will redeliver it';
+export const ALREADY_SETTLED = 'Message is already acknowledged or rejected, ignoring';
 export const ROOT_MODULE_DECLARED = 'Root RmqNestjsModule already declared!';

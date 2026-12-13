@@ -197,13 +197,17 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
           message.properties.correlationId,
         );
       }
-      if (result.rejected && !this.options.queue.consumeOptions?.noAck) {
-        this.rmqNestjsConnectService.nack(message, false, false);
-      }
+      if (result.settle) this.settle(message, result.settle);
     } catch (error) {
       this.logger.error('Error processing message', { error, message });
-      this.rmqNestjsConnectService.nack(message, false, false);
+      this.settle(message, 'nack');
     }
+  }
+
+  private settle(message: ConsumeMessage, how: 'ack' | 'nack') {
+    if (this.rmqNestjsConnectService.isSettled(message)) return;
+    if (how === 'ack') this.rmqNestjsConnectService.ack(message);
+    else this.rmqNestjsConnectService.nack(message, false, false);
   }
 
   private async handle(
@@ -218,9 +222,9 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
       messageParse = value;
     }
     const middlewareResult = await this.executeMiddlewares(consumer, message, messageParse);
-    if (middlewareResult.rejected) return middlewareResult;
+    if (middlewareResult.settle) return middlewareResult;
     const interceptorsReversed = await this.interceptorsReverse(consumer, message, messageParse);
-    if (middlewareResult.content != null) return middlewareResult;
+    if (middlewareResult.content != null) return { ...middlewareResult, settle: 'ack' };
     if (consumer.handler) {
       const result = await this.handleMessage(consumer.handler, messageParse, message);
       await this.reverseInterceptors(interceptorsReversed, result.content, message);
@@ -252,7 +256,7 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
       return {
         content: {},
         headers: this.rmqErrorService.buildError(error),
-        rejected: true,
+        settle: 'nack',
       };
     }
     return result;
@@ -331,12 +335,12 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
 
   private async sendReply(
     replyTo: string,
-    consumer: MetaTagEndpoint,
+    consumer: MetaTagEndpoint | undefined,
     result: IResult,
     correlationId: string,
   ) {
     const serializedResult =
-      consumer.serdes?.serialize(result.content) || this.serDes.serialize(result.content);
+      consumer?.serdes?.serialize(result.content) || this.serDes.serialize(result.content);
     await this.rmqNestjsConnectService.sendToReplyQueue({
       replyTo,
       content: serializedResult,
@@ -391,6 +395,7 @@ export class RmqService implements OnModuleInit, OnModuleDestroy {
       headers: this.rmqErrorService.buildError(
         new RMQError(errorMessage, this.options.serviceName),
       ),
+      settle: 'nack',
     };
   }
 

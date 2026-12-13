@@ -1,5 +1,6 @@
 import { Inject, Injectable, LoggerService, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import {
+  ALREADY_SETTLED,
   CLOSE_EVENT,
   CLOSE_MESSAGE,
   CONNECT_BLOCKED,
@@ -52,6 +53,8 @@ export class RmqNestjsConnectService implements OnModuleInit, OnModuleDestroy {
   private recovery: Promise<void> = null;
   private readonly setups: (() => Promise<void>)[] = [];
   private readonly deliveredOn = new WeakMap<Message, Channel>();
+  private readonly settled = new WeakSet<Message>();
+  private readonly settledUpTo = new WeakMap<Channel, number>();
   constructor(
     @Inject(RMQ_OPTIONS)
     private readonly RMQOptions: IRMQOptions,
@@ -97,19 +100,37 @@ export class RmqNestjsConnectService implements OnModuleInit, OnModuleDestroy {
   }
 
   ack(...params: Parameters<Channel['ack']>): ReturnType<Channel['ack']> {
-    if (this.canSettle(params[0])) this.baseChannel.ack(...params);
+    if (this.claim(params[0], params[1])) this.baseChannel.ack(...params);
   }
 
   nack(...params: Parameters<Channel['nack']>): ReturnType<Channel['nack']> {
-    if (this.canSettle(params[0])) this.baseChannel.nack(...params);
+    if (this.claim(params[0], params[1])) this.baseChannel.nack(...params);
   }
 
-  /** Delivery tags are only valid on the channel that delivered the message. */
-  private canSettle(message: Message): boolean {
-    const channel = this.deliveredOn.get(message) ?? this.baseChannel;
-    if (channel && channel === this.baseChannel) return true;
-    this.logger.warn(STALE_MESSAGE);
-    return false;
+  /** True if the message needs no `ack` or `nack` anymore, or never did (`noAck: true`). */
+  isSettled(message: Message): boolean {
+    const upTo = this.settledUpTo.get(this.channelOf(message)) ?? 0;
+    return this.settled.has(message) || message.fields.deliveryTag <= upTo;
+  }
+
+  /** RabbitMQ closes the channel when a message is settled twice or on another channel. */
+  private claim(message: Message, allUpTo = false): boolean {
+    const channel = this.channelOf(message);
+    if (!channel || channel !== this.baseChannel) {
+      this.logger.warn(STALE_MESSAGE);
+      return false;
+    }
+    if (this.isSettled(message)) {
+      this.logger.warn(ALREADY_SETTLED);
+      return false;
+    }
+    this.settled.add(message);
+    if (allUpTo) this.settledUpTo.set(channel, message.fields.deliveryTag);
+    return true;
+  }
+
+  private channelOf(message: Message): Channel {
+    return this.deliveredOn.get(message) ?? this.baseChannel;
   }
 
   async assertQueue(typeQueue: TypeQueue, options?: IQueue): Promise<Replies.AssertQueue> {
@@ -183,7 +204,7 @@ export class RmqNestjsConnectService implements OnModuleInit, OnModuleDestroy {
     try {
       await this.baseChannel.consume(
         queue,
-        this.onDelivery(this.baseChannel, queue, listenQueue),
+        this.onDelivery(this.baseChannel, queue, listenQueue, consumeOptions?.noAck),
         consumeOptions || {
           noAck: false,
         },
@@ -220,6 +241,7 @@ export class RmqNestjsConnectService implements OnModuleInit, OnModuleDestroy {
     channel: Channel,
     queue: string,
     listenQueue: (msg: ConsumeMessage | null) => void,
+    noAck = false,
   ) {
     return (message: ConsumeMessage | null) => {
       if (!message) {
@@ -228,6 +250,7 @@ export class RmqNestjsConnectService implements OnModuleInit, OnModuleDestroy {
         return;
       }
       this.deliveredOn.set(message, channel);
+      if (noAck) this.settled.add(message);
       listenQueue(message);
     };
   }

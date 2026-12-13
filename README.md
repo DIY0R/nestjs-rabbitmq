@@ -405,6 +405,15 @@ In some cases, when a non-processable message arrives in the queue, it will stay
 
 If you want to manually acknowledge messages, set `consumeOptions: { noAck: false }` in the queue. If you want the library to automatically acknowledge messages, set `noAck: true`, so you don't have to explicitly call `ack`.
 
+With `noAck: false` the library settles the messages that never reach your method:
+
+| Case | Result |
+| --- | --- |
+| Invalid content, failed validation, no matching route, a middleware throws | `nack` without requeue, so the message is dropped or goes to the dead-letter exchange of the queue |
+| A middleware returns a value | `ack` |
+
+Once your method is called, settling the message is up to you, also when the method throws. A second `ack` or `nack` for the same message is ignored with a warning.
+
 Here’s a more polished version of your text:
 
 ---
