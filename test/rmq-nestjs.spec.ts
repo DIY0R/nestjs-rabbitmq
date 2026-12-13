@@ -3,6 +3,7 @@ import { Test } from '@nestjs/testing';
 import { RmqServiceController } from './mocks/rmq.controller';
 import { RmqModule, RmqService, TypeChannel, RMQError } from '../lib';
 import { ConnectionMockModule } from './mocks/rmq-nestjs.module';
+import { RmqNestjsConnectService } from '../lib/rmq-connect.service';
 import { hostname } from 'node:os';
 import { MyGlobalRMQErrorHandler } from './mocks/error.handlers';
 import { MyClass } from './mocks/dto/myClass.dto';
@@ -11,6 +12,7 @@ describe('RMQe2e', () => {
   let api: INestApplication;
   let rmqServiceController: RmqServiceController;
   let rmqService: RmqService;
+  let rmqConnectService: RmqNestjsConnectService;
 
   beforeAll(async () => {
     const apiModule = await Test.createTestingModule({
@@ -57,6 +59,7 @@ describe('RMQe2e', () => {
 
     rmqServiceController = apiModule.get<RmqServiceController>(RmqServiceController);
     rmqService = apiModule.get<RmqService>(RmqService);
+    rmqConnectService = apiModule.get(RmqNestjsConnectService);
   });
 
   test('check connection', async () => {
@@ -187,6 +190,21 @@ describe('RMQe2e', () => {
         return: boolean;
       }>(obj, topic);
       expect(message).toEqual({ return: true });
+    });
+
+    it('does not call the handler when middleware throws', async () => {
+      const ack = jest.spyOn(rmqService, 'ack');
+      const nack = jest.spyOn(rmqConnectService, 'nack');
+      const topic = 'text.middleware.error';
+      await expect(rmqServiceController.sendMessage({}, topic)).rejects.toMatchObject({
+        message: 'Forbidden',
+        status: 403,
+      });
+      await delay(100);
+      expect(ack).not.toHaveBeenCalled();
+      expect(nack).toHaveBeenCalledTimes(1);
+      ack.mockRestore();
+      nack.mockRestore();
     });
   });
 

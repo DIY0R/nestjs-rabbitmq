@@ -14,6 +14,7 @@ import { EventInterceptorClass, EventInterceptorEndpoint } from './event.interce
 import {
   EventMiddlewareClass,
   EventMiddlewareEndpoint,
+  EventMiddlewareEndpointError,
   EventMiddlewareEndpointReturn,
 } from './event.middleware';
 import { MyClass } from './dto/myClass.dto';
@@ -103,6 +104,13 @@ export class RmqEvents {
   messageMiddlewareReturn(obj: any, consumeMessage: ConsumeMessage) {
     this.rmqService.ack(consumeMessage);
     return obj;
+  }
+
+  @RmqMiddleware(EventMiddlewareEndpointError)
+  @MessageRoute('text.middleware.error')
+  messageMiddlewareError(obj: any, consumeMessage: ConsumeMessage) {
+    this.rmqService.ack(consumeMessage);
+    return { reached: true };
   }
 
   @MessageRoute('text.number')
