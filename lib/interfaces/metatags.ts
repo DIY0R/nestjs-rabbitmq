@@ -8,7 +8,7 @@ export interface MetaTagEndpoint {
   serdes?: ISerDes | undefined;
   interceptors: CallbackFunctionVariadic[];
   middlewares: TypeRmqMiddleware[];
-  validate: null;
+  validate: (new () => object) | null;
 }
 export type IMetaTagsMap = Map<string, MetaTagEndpoint>;
 export interface IDescriptorRoute {

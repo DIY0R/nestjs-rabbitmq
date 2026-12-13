@@ -17,7 +17,7 @@ import {
   EventMiddlewareEndpointError,
   EventMiddlewareEndpointReturn,
 } from './event.middleware';
-import { MyClass } from './dto/myClass.dto';
+import { MyClass, MyNestedClass, MyUntypedNestedClass } from './dto/myClass.dto';
 
 @Injectable()
 @SerDes({
@@ -122,6 +122,27 @@ export class RmqEvents {
   @MessageRoute('message.valid')
   @RMQValidate()
   getValidMessage(obj: MyClass, consumeMessage: ConsumeMessage) {
+    this.rmqService.ack(consumeMessage);
+    return { message: obj };
+  }
+
+  @MessageRoute('message.valid.instance')
+  @RMQValidate()
+  getValidInstance(obj: MyClass, consumeMessage: ConsumeMessage) {
+    this.rmqService.ack(consumeMessage);
+    return { isInstance: obj instanceof MyClass };
+  }
+
+  @MessageRoute('message.valid.nested')
+  @RMQValidate()
+  getValidNested(obj: MyNestedClass, consumeMessage: ConsumeMessage) {
+    this.rmqService.ack(consumeMessage);
+    return { message: obj };
+  }
+
+  @MessageRoute('message.valid.untyped')
+  @RMQValidate()
+  getValidUntyped(obj: MyUntypedNestedClass, consumeMessage: ConsumeMessage) {
     this.rmqService.ack(consumeMessage);
     return { message: obj };
   }

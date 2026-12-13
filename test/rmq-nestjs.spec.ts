@@ -233,6 +233,42 @@ describe('RMQe2e', () => {
         );
       }
     });
+
+    it('passes the validated instance to the handler', async () => {
+      const topic = 'message.valid.instance';
+      const reply = await rmqServiceController.sendMessage({ age: 20, name: 'Diy0r' }, topic);
+      expect(reply).toEqual({ isInstance: true });
+    });
+
+    it.each([
+      ['own "constructor" key', '{"constructor":"x","name":5,"age":1}'],
+      ['own "__proto__" key', '{"__proto__":{},"name":5,"age":1}'],
+    ])('rejects an invalid message with %s', async (_, json) => {
+      await expect(
+        rmqServiceController.sendMessage(JSON.parse(json), 'message.valid'),
+      ).rejects.toThrow('name must be a string');
+    });
+
+    it.each(['null', '[]', '"text"', '1'])('rejects the non-object message %s', async json => {
+      await expect(
+        rmqServiceController.sendMessage(JSON.parse(json), 'message.valid'),
+      ).rejects.toThrow('Message content must be an object');
+    });
+
+    it('validates nested objects', async () => {
+      const topic = 'message.valid.nested';
+      const valid = { inner: { age: 20, name: 'Diy0r' } };
+      expect(await rmqServiceController.sendMessage(valid, topic)).toEqual({ message: valid });
+      await expect(
+        rmqServiceController.sendMessage({ inner: { age: '20', name: 'Diy0r' } }, topic),
+      ).rejects.toThrow('inner.age must be an integer number');
+    });
+
+    it('rejects nested objects that have no @Type', async () => {
+      await expect(
+        rmqServiceController.sendMessage({ inner: { age: '20' } }, 'message.valid.untyped'),
+      ).rejects.toThrow('inner.an unknown value was passed to the validate function');
+    });
   });
 
   afterAll(async () => {
