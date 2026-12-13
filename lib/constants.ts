@@ -43,4 +43,7 @@ export const CONNECT_FAILED_MESSAGE = 'Failed to connect to RMQ';
 export const WRONG_CREDENTIALS_MESSAGE = 'Wrong credentials for RMQ';
 export const CONNECT_BLOCKED_MESSAGE = 'Connection blocked';
 export const SUCCESSFUL_CONNECT = 'Successfully connected to RabbitMQ';
+export const NOT_CONNECTED = 'No connection to RabbitMQ';
+export const STALE_MESSAGE =
+  'Message was delivered on a lost connection and cannot be settled, RabbitMQ will redeliver it';
 export const ROOT_MODULE_DECLARED = 'Root RmqNestjsModule already declared!';

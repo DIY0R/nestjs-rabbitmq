@@ -50,7 +50,9 @@ export class RmqGlobalService implements OnModuleInit {
   }
 
   async onModuleInit() {
-    if (this.extendedOptions?.globalBroker?.replyTo) await this.replyQueue();
+    if (this.extendedOptions?.globalBroker?.replyTo) {
+      await this.rmqNestjsConnectService.addSetup(() => this.replyQueue());
+    }
     this.isInitialized = true;
   }
 
@@ -67,6 +69,7 @@ export class RmqGlobalService implements OnModuleInit {
     try {
       if (!this.replyToQueue) throw Error(INDICATE_REPLY_QUEUE_GLOBAL);
       await this.initializationCheck();
+      await this.rmqNestjsConnectService.waitForRecovery();
       const { messageTimeout, serviceName } = this.extendedOptions.globalBroker;
       return new Promise<IReply>(async (resolve, reject) => {
         const correlationId = getUniqId();
@@ -87,21 +90,27 @@ export class RmqGlobalService implements OnModuleInit {
           }
         };
 
-        await this.rmqNestjsConnectService.publish(
-          {
-            exchange: exchange,
-            routingKey: topic,
-            content: this.serDes.serialize(message),
-            options: {
-              replyTo: this.replyToQueue.queue,
-              appId: serviceName,
-              correlationId,
-              timestamp: new Date().getTime(),
-              ...options,
+        try {
+          await this.rmqNestjsConnectService.publish(
+            {
+              exchange: exchange,
+              routingKey: topic,
+              content: this.serDes.serialize(message),
+              options: {
+                replyTo: this.replyToQueue.queue,
+                appId: serviceName,
+                correlationId,
+                timestamp: new Date().getTime(),
+                ...options,
+              },
             },
-          },
-          confirmationFunction,
-        );
+            confirmationFunction,
+          );
+        } catch (error) {
+          clearTimeout(timerId);
+          this.sendResponseEmitter.removeAllListeners(correlationId);
+          reject(error);
+        }
       });
     } catch (error) {
       this.logger.error(error);
@@ -119,7 +128,7 @@ export class RmqGlobalService implements OnModuleInit {
         if (err !== null) return reject(NACKED);
         resolve({ status: 'ok' });
       };
-      this.rmqNestjsConnectService.publish(
+      const published = this.rmqNestjsConnectService.publish(
         {
           exchange,
           routingKey: topic,
@@ -132,9 +141,11 @@ export class RmqGlobalService implements OnModuleInit {
         },
         confirmationFunction,
       );
-      if (this.extendedOptions?.typeChannel !== TypeChannel.CONFIRM_CHANNEL) {
-        resolve({ status: 'ok' });
-      }
+      published.then(() => {
+        if (this.extendedOptions?.typeChannel !== TypeChannel.CONFIRM_CHANNEL) {
+          resolve({ status: 'ok' });
+        }
+      }, reject);
     });
   }
 

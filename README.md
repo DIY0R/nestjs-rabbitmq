@@ -668,6 +668,8 @@ const isConnected = this.rmqService.healthCheck();
 
 **'this.rmqService.healthCheck()'** - Check if you are still connected to RMQ.
 
+If the connection is lost, the library keeps trying to reconnect every 5 seconds and then declares exchanges, queues, bindings and consumers again. Until that is finished `healthCheck()` returns `false`, and `send` and `notify` reject. Messages that were being processed when the connection was lost are redelivered by RabbitMQ, so handlers should be idempotent.
+
 ```ts
 this.rmqService.ack(message);
 ```
